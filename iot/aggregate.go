@@ -34,6 +34,11 @@ const (
 	// attributable to one event. A 4-hour silence with the level having
 	// fallen 4% just means the vehicle drove during the gap — not a drop.
 	fuelEventMaxGapMinutes = 5.0
+
+	// The same two thresholds for devices that report litres. They are the
+	// percentage thresholds on a typical 200 L tank (5% ≈ 10 L, 3% ≈ 6 L).
+	refuelMinLitres = 10.0
+	dropMinLitres   = 6.0
 )
 
 // AggregateDay reduces a day's pings (oldest first) into a DailyResult:
@@ -49,13 +54,25 @@ const (
 // slightly on long straight legs and underestimates on tight curves with
 // sparse pings. For ~1ppm cadence both errors are sub-1%.
 func AggregateDay(vehicleID string, day time.Time, pings []Ping, tankCapacityLitres int) DailyResult {
-	sum, events := aggregateAndDetect(vehicleID, day, pings, tankCapacityLitres)
+	return AggregateDayWithUnit(vehicleID, day, pings, tankCapacityLitres, "")
+}
+
+// AggregateDayWithUnit is AggregateDay for a device whose fuel_level_unit is
+// known (fleet iot_devices.fuel_level_unit):
+//
+//   - FuelUnitLitres ("L"): readings are litres. They are used directly and the
+//     refuel/drop thresholds are litres (refuelMinLitres / dropMinLitres). The
+//     percentage columns are derived from the tank capacity when it is known.
+//   - FuelUnitPercent ("pct") or "" (unset): readings are percent, exactly as
+//     before; litres come from the tank capacity when known.
+func AggregateDayWithUnit(vehicleID string, day time.Time, pings []Ping, tankCapacityLitres int, fuelLevelUnit string) DailyResult {
+	sum, events := aggregateAndDetect(vehicleID, day, pings, tankCapacityLitres, NormalizeFuelUnit(fuelLevelUnit))
 	return DailyResult{Summary: sum, FuelEvents: events}
 }
 
 // aggregateAndDetect is the inner implementation; split so distance/moving
 // computation and fuel computation share a single pass over the ping list.
-func aggregateAndDetect(vehicleID string, day time.Time, pings []Ping, tankCapacityLitres int) (DailySummary, []FuelEvent) {
+func aggregateAndDetect(vehicleID string, day time.Time, pings []Ping, tankCapacityLitres int, unit string) (DailySummary, []FuelEvent) {
 	sum := DailySummary{
 		VehicleID: vehicleID,
 		Day:       day.UTC().Truncate(24 * time.Hour),
@@ -84,10 +101,16 @@ func aggregateAndDetect(vehicleID string, day time.Time, pings []Ping, tankCapac
 		// Fuel: sum of negative deltas between consecutive pings, EXCLUDING
 		// jumps that trip the refuel detector. consumedPct accumulates as a
 		// positive number; we negate to get "used".
-		consumedPct      float64
-		hasFuelReadings  bool
-		events           []FuelEvent
+		consumedPct     float64 // litres when the device reports litres
+		hasFuelReadings bool
+		events          []FuelEvent
 	)
+
+	inLitres := unit == FuelUnitLitres
+	refuelMin, dropMin := refuelMinPct, dropMinPct
+	if inLitres {
+		refuelMin, dropMin = refuelMinLitres, dropMinLitres
+	}
 
 	for i, p := range pings {
 		if p.SpeedKmh != nil {
@@ -138,11 +161,11 @@ func aggregateAndDetect(vehicleID string, day time.Time, pings []Ping, tankCapac
 			delta := *p.FuelLevel - *prev.FuelLevel
 
 			switch {
-			case delta >= refuelMinPct:
-				events = append(events, buildFuelEvent("refuel", vehicleID, p, *prev.FuelLevel, *p.FuelLevel, delta, tankCapacityLitres, gapMin, sample))
+			case delta >= refuelMin:
+				events = append(events, buildFuelEvent("refuel", vehicleID, p, *prev.FuelLevel, *p.FuelLevel, delta, tankCapacityLitres, inLitres, gapMin, sample))
 				// Refuel jumps are excluded from "fuel used".
-			case delta <= -dropMinPct && gapMin <= fuelEventMaxGapMinutes:
-				events = append(events, buildFuelEvent("drop", vehicleID, p, *prev.FuelLevel, *p.FuelLevel, delta, tankCapacityLitres, gapMin, sample))
+			case delta <= -dropMin && gapMin <= fuelEventMaxGapMinutes:
+				events = append(events, buildFuelEvent("drop", vehicleID, p, *prev.FuelLevel, *p.FuelLevel, delta, tankCapacityLitres, inLitres, gapMin, sample))
 				consumedPct += -delta
 			case delta < 0:
 				// Normal consumption: add to the running tally.
@@ -162,7 +185,11 @@ func aggregateAndDetect(vehicleID string, day time.Time, pings []Ping, tankCapac
 	sum.MovingMinutes = int(math.Round(movingMin))
 	sum.IdleMinutes = int(math.Round(idleMin))
 
-	if hasFuelReadings && tankCapacityLitres > 0 {
+	if hasFuelReadings && inLitres {
+		// consumed is already litres.
+		used := consumedPct
+		sum.FuelUsedLitres = &used
+	} else if hasFuelReadings && tankCapacityLitres > 0 {
 		used := consumedPct / 100.0 * float64(tankCapacityLitres)
 		sum.FuelUsedLitres = &used
 	}
@@ -174,7 +201,7 @@ func aggregateAndDetect(vehicleID string, day time.Time, pings []Ping, tankCapac
 // vehicle was moving fast (refuelling at speed is implausible — the
 // device may have glitched) or when the gap between pings is large
 // enough that the delta could be normal consumption rather than an event.
-func buildFuelEvent(kind, vehicleID string, p Ping, before, after, delta float64, tankCapacityLitres int, gapMin, speedSample float64) FuelEvent {
+func buildFuelEvent(kind, vehicleID string, p Ping, before, after, delta float64, tankCapacityLitres int, inLitres bool, gapMin, speedSample float64) FuelEvent {
 	ev := FuelEvent{
 		VehicleID:  vehicleID,
 		Kind:       kind,
@@ -187,7 +214,20 @@ func buildFuelEvent(kind, vehicleID string, p Ping, before, after, delta float64
 		Ignition:   p.Ignition,
 		Confidence: "high",
 	}
-	if tankCapacityLitres > 0 {
+	if inLitres {
+		// Readings are litres: that is the event's size. The percentage columns
+		// (NOT NULL in fuel_events) are derived from the tank when it is known;
+		// otherwise they stay 0 and the note says why.
+		dl := delta
+		ev.DeltaLitres = &dl
+		if tankCapacityLitres > 0 {
+			c := float64(tankCapacityLitres)
+			ev.DeltaPct, ev.BeforePct, ev.AfterPct = delta/c*100, before/c*100, after/c*100
+		} else {
+			ev.DeltaPct, ev.BeforePct, ev.AfterPct = 0, 0, 0
+			ev.Notes = "device reports litres; tank capacity unknown so percentages not derived"
+		}
+	} else if tankCapacityLitres > 0 {
 		dl := delta / 100.0 * float64(tankCapacityLitres)
 		ev.DeltaLitres = &dl
 	}
@@ -197,10 +237,10 @@ func buildFuelEvent(kind, vehicleID string, p Ping, before, after, delta float64
 		// telemetry glitch, not an actual fill.
 		if speedSample >= movingThresholdKmh {
 			ev.Confidence = "low"
-			ev.Notes = "level rose while vehicle was moving"
+			ev.Notes = joinNote(ev.Notes, "level rose while vehicle was moving")
 		} else if p.Ignition != nil && *p.Ignition {
 			ev.Confidence = "medium"
-			ev.Notes = "level rose with ignition on"
+			ev.Notes = joinNote(ev.Notes, "level rose with ignition on")
 		}
 	case "drop":
 		// A sharp drop while parked + ignition off is the textbook theft
@@ -209,10 +249,10 @@ func buildFuelEvent(kind, vehicleID string, p Ping, before, after, delta float64
 		switch {
 		case p.Ignition != nil && !*p.Ignition && speedSample < movingThresholdKmh:
 			ev.Confidence = "high"
-			ev.Notes = "drop while parked, ignition off"
+			ev.Notes = joinNote(ev.Notes, "drop while parked, ignition off")
 		case speedSample >= movingThresholdKmh:
 			ev.Confidence = "low"
-			ev.Notes = "drop while moving — possibly normal consumption"
+			ev.Notes = joinNote(ev.Notes, "drop while moving — possibly normal consumption")
 		default:
 			ev.Confidence = "medium"
 		}
@@ -221,4 +261,11 @@ func buildFuelEvent(kind, vehicleID string, p Ping, before, after, delta float64
 		}
 	}
 	return ev
+}
+
+func joinNote(a, b string) string {
+	if a == "" {
+		return b
+	}
+	return a + "; " + b
 }

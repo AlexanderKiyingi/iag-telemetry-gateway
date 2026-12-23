@@ -27,6 +27,7 @@ var (
 type Store struct {
 	operational *pgxpool.Pool
 	telemetry   *pgxpool.Pool
+	fuelUnits   fuelUnitCache
 }
 
 // NewStore wires one pool for both operational and telemetry tables (local dev).

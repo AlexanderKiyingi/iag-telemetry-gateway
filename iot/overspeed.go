@@ -156,15 +156,18 @@ func (s *Store) ApplyOverspeed(ctx context.Context, p Ping, cfg OverspeedConfig)
 	}
 	d := evaluateOverspeed(prev, *p.SpeedKmh, limit, p.TS, minDur)
 
-	if d.Next != prev {
-		if err := s.saveOverspeedState(ctx, p.VehicleID, d.Next, p.TS); err != nil {
+	// The alert goes first. The saved state says "already alerted", so saving it
+	// ahead of an alert that then failed would lose the alert for good. The
+	// alert's id comes from the breach, so repeating it is harmless.
+	if d.Alert {
+		if err := s.insertOverspeedSafetyEvent(ctx, p, d); err != nil {
 			return err
 		}
 	}
-	if !d.Alert {
-		return nil
+	if d.Next != prev {
+		return s.saveOverspeedState(ctx, p.VehicleID, d.Next, p.TS)
 	}
-	return s.insertOverspeedSafetyEvent(ctx, p, d)
+	return nil
 }
 
 // loadOverspeedContext reads the applicable speed limit and the current breach
@@ -245,7 +248,7 @@ func (s *Store) insertOverspeedSafetyEvent(ctx context.Context, p Ping, d Oversp
 	if start.IsZero() {
 		start = p.TS
 	}
-	id := fmt.Sprintf("SAF-SPD-%s-%d", p.VehicleID, start.Unix())
+	id := safetyEventID(fmt.Sprintf("SAF-SPD-%s-%d", p.VehicleID, start.Unix()))
 
 	// Severity scales with how far over: 10% over a highway limit is a
 	// different conversation from 50% over.
@@ -253,8 +256,8 @@ func (s *Store) insertOverspeedSafetyEvent(ctx context.Context, p Ping, d Oversp
 	if d.Limit > 0 && d.Next.peakKmh >= d.Limit*1.25 {
 		severity = "crit"
 	}
-	desc := fmt.Sprintf("Vehicle %s exceeded %.0f km/h (peak %.0f km/h)",
-		p.VehicleID, d.Limit, d.Next.peakKmh)
+	// The vehicle is on the row; its id here would be a UUID on people's screens.
+	desc := fmt.Sprintf("Exceeded %.0f km/h (peak %.0f km/h)", d.Limit, d.Next.peakKmh)
 	loc := fmt.Sprintf("%.4f, %.4f", p.Lat, p.Lng)
 
 	_, err := s.op().Exec(ctx, `

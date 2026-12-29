@@ -2,6 +2,7 @@ package iot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -77,6 +78,7 @@ func (s *Store) ApplyGeofenceTransitions(ctx context.Context, transitions []Geof
 		return err
 	}
 
+	var errs []error
 	for _, tr := range transitions {
 		if tr.Ping.VehicleID == "" {
 			continue
@@ -85,24 +87,23 @@ func (s *Store) ApplyGeofenceTransitions(ctx context.Context, transitions []Geof
 		if known && prevInside == tr.Entered {
 			continue
 		}
+		// The state is recorded for every crossing; only a breach is reported (a
+		// "stay inside" fence raising an event each time a vehicle arrived back
+		// where it belonged would bury the one event that matters), and never on
+		// the first observation. The alert goes before the state: once the state
+		// is saved this crossing is not looked at again, so an alert that failed
+		// after it would be lost.
+		if known && (GeofencePOI{Rule: tr.Rule}).Breaches(tr.Entered) {
+			if err := s.insertGeofenceSafetyEvent(ctx, tr); err != nil {
+				errs = append(errs, err)
+				continue // one failed alert must not hold up the other places
+			}
+		}
 		if err := s.upsertGeofenceState(ctx, tr.Ping.VehicleID, tr.POIName, tr.Entered, tr.Ping.TS); err != nil {
-			return err
-		}
-		if !known {
-			// First observation — record state only, no alert.
-			continue
-		}
-		// The state above is recorded for every crossing; only a breach is
-		// reported. A "stay inside" fence raising an event each time a vehicle
-		// arrived back where it belonged would bury the one event that matters.
-		if !(GeofencePOI{Rule: tr.Rule}).Breaches(tr.Entered) {
-			continue
-		}
-		if err := s.insertGeofenceSafetyEvent(ctx, tr); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // geofenceStateFor reads this vehicle's inside/outside flag for every named POI
@@ -154,7 +155,7 @@ func (s *Store) insertGeofenceSafetyEvent(ctx context.Context, tr GeofenceTransi
 		eventType = "Near-miss"
 		severity = "info"
 	}
-	desc := fmt.Sprintf("Vehicle %s geofence %s %s", tr.Ping.VehicleID, tr.POIName, action)
+	desc := fmt.Sprintf("Geofence %s %s", tr.POIName, action)
 
 	// A rule changes what the crossing IS, so it changes how it reads in the
 	// safety log. "exited Northern Corridor" and "left permitted area Northern
@@ -163,13 +164,13 @@ func (s *Store) insertGeofenceSafetyEvent(ctx context.Context, tr GeofenceTransi
 	switch ParseGeofenceRule(string(tr.Rule)) {
 	case RuleStayInside:
 		eventType, severity = "Driver behaviour", "crit"
-		desc = fmt.Sprintf("Vehicle %s left permitted area %s", tr.Ping.VehicleID, tr.POIName)
+		desc = fmt.Sprintf("Left permitted area %s", tr.POIName)
 	case RuleNoEntry:
 		eventType, severity = "Driver behaviour", "crit"
-		desc = fmt.Sprintf("Vehicle %s entered restricted area %s", tr.Ping.VehicleID, tr.POIName)
+		desc = fmt.Sprintf("Entered restricted area %s", tr.POIName)
 	}
 
-	id := fmt.Sprintf("SAF-GEO-%s-%s-%d", tr.Ping.VehicleID, geofencePOIKey(tr.POIName), tr.Ping.TS.Unix())
+	id := safetyEventID(fmt.Sprintf("SAF-GEO-%s-%s-%d", tr.Ping.VehicleID, geofencePOIKey(tr.POIName), tr.Ping.TS.Unix()))
 	loc := fmt.Sprintf("%s · %.4f, %.4f", tr.POIName, tr.Ping.Lat, tr.Ping.Lng)
 	const q = `
         INSERT INTO safety_events (
@@ -196,4 +197,3 @@ func geofencePOIKey(name string) string {
 	}
 	return s
 }
-
